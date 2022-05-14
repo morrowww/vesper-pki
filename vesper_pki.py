@@ -186,5 +186,231 @@ def decode_asn1_time(node: ASN1Node) -> datetime.datetime:
         year = 2000 + yy if yy < 50 else 1900 + yy
         return datetime.datetime(
             year,
+            int(text[2:4]),
+            int(text[4:6]),
+            int(text[6:8]),
+            int(text[8:10]),
+            int(text[10:12]),
+            tzinfo=datetime.timezone.utc,
+        )
+    if node.tag_number == 24:  # GeneralizedTime: YYYYMMDDHHMMSSZ
+        return datetime.datetime(
+            int(text[0:4]),
+            int(text[4:6]),
+            int(text[6:8]),
+            int(text[8:10]),
+            int(text[10:12]),
+            int(text[12:14]),
+            tzinfo=datetime.timezone.utc,
+        )
+    raise ValueError(f"Unsupported ASN.1 time tag {node.tag_number}")
 
-# Core engine work in progress
+
+def decode_dn(seq_node: ASN1Node) -> Dict[str, str]:
+    dn: Dict[str, str] = {}
+    for rdn_set in seq_node.children:
+        for atv in rdn_set.children:
+            if len(atv.children) >= 2:
+                oid = decode_oid(atv.children[0].raw_value)
+                key = OID_NAMES.get(oid, oid)
+                val = atv.children[1].raw_value.decode("utf-8", errors="replace")
+                dn[key] = val
+    return dn
+
+
+def format_dn(dn: Dict[str, str]) -> str:
+    order = ["CN", "OU", "O", "L", "ST", "C"]
+    parts = [f"{k}={dn[k]}" for k in order if k in dn]
+    for k, v in dn.items():
+        if k not in order:
+            parts.append(f"{k}={v}")
+    return ", ".join(parts) if parts else "<empty>"
+
+
+# ── X.509 Certificate Model & Parser ────────────────────────────────────────
+
+@dataclasses.dataclass
+class AuditFinding:
+    severity: str   # "CRITICAL", "HIGH", "MEDIUM", "INFO"
+    code: str
+    message: str
+
+
+@dataclasses.dataclass
+class X509CertificateInfo:
+    version: int
+    serial_hex: str
+    signature_oid: str
+    signature_algorithm: str
+    issuer: Dict[str, str]
+    issuer_dn: str
+    subject: Dict[str, str]
+    subject_dn: str
+    not_before: str
+    not_after: str
+    days_remaining: int
+    lifetime_days: int
+    pubkey_algorithm: str
+    pubkey_bits: int
+    is_ca: bool
+    is_self_signed: bool
+    san_entries: List[str]
+    sha256_fingerprint: str
+    findings: List[AuditFinding]
+    hygiene_score: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = dataclasses.asdict(self)
+        return d
+
+
+def _parse_pubkey(spki: ASN1Node) -> Tuple[str, int]:
+    if len(spki.children) < 2:
+        return "unknown", 0
+    alg_seq = spki.children[0]
+    bit_str = spki.children[1].raw_value
+    alg_oid = decode_oid(alg_seq.children[0].raw_value) if alg_seq.children else ""
+    alg_name = OID_NAMES.get(alg_oid, alg_oid)
+
+    payload = bit_str[1:] if len(bit_str) > 1 else b""
+    if alg_oid == "1.2.840.113549.1.1.1" and payload:
+        # RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+        try:
+            rsa_seq, _ = parse_der(payload)
+            if rsa_seq.children:
+                mod = int.from_bytes(rsa_seq.children[0].raw_value, "big", signed=False)
+                return "RSA", mod.bit_length()
+        except ValueError:
+            pass
+        return "RSA", len(payload) * 8
+
+    if alg_oid == "1.2.840.10045.2.1":
+        curve_oid = decode_oid(alg_seq.children[1].raw_value) if len(alg_seq.children) > 1 else ""
+        curve_name = OID_NAMES.get(curve_oid, curve_oid)
+        bits = CURVE_BITS.get(curve_oid, max(0, (len(payload) - 1) * 4))
+        return f"ECDSA ({curve_name})", bits
+
+    if alg_oid == "1.3.101.112":
+        return "Ed25519", 256
+
+    return alg_name, len(payload) * 8
+
+
+def _parse_extensions(ext_wrapper: ASN1Node) -> Tuple[bool, List[str]]:
+    is_ca = False
+    sans: List[str] = []
+    ext_seq = ext_wrapper.children[0] if ext_wrapper.children else ext_wrapper
+    for ext in ext_seq.children:
+        if len(ext.children) < 2:
+            continue
+        oid = decode_oid(ext.children[0].raw_value)
+        # extnValue is the last OCTET STRING child (optional critical BOOLEAN may sit in between)
+        val_node = ext.children[-1]
+        if oid == "2.5.29.19":  # basicConstraints
+            try:
+                bc, _ = parse_der(val_node.raw_value)
+                if bc.children and bc.children[0].tag_number == 1:
+                    is_ca = bc.children[0].raw_value != b"\x00"
+            except ValueError:
+                pass
+        elif oid == "2.5.29.17":  # subjectAltName
+            try:
+                san_seq, _ = parse_der(val_node.raw_value)
+                for gn in san_seq.children:
+                    if gn.tag_class == 2 and gn.tag_number == 2:  # dNSName
+                        sans.append("DNS:" + gn.raw_value.decode("ascii", errors="replace"))
+                    elif gn.tag_class == 2 and gn.tag_number == 7 and len(gn.raw_value) == 4:
+                        sans.append("IP:" + ".".join(str(b) for b in gn.raw_value))
+            except ValueError:
+                pass
+    return is_ca, sans
+
+
+def inspect_der_certificate(
+    der_bytes: bytes,
+    now: Optional[datetime.datetime] = None,
+) -> X509CertificateInfo:
+    """Parse a DER-encoded X.509 certificate and evaluate its cryptographic posture."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    cert, _ = parse_der(der_bytes)
+    if not cert.constructed or len(cert.children) < 2:
+        raise ValueError("Invalid X.509 Certificate top-level SEQUENCE.")
+
+    tbs = cert.children[0]
+    sig_alg_outer = cert.children[1]
+
+    idx = 0
+    version = 1
+    if tbs.children and tbs.children[0].tag_class == 2 and tbs.children[0].tag_number == 0:
+        version = decode_integer(tbs.children[0].children[0].raw_value) + 1
+        idx = 1
+
+    serial = abs(decode_integer(tbs.children[idx].raw_value))
+    serial_hex = ":".join(f"{b:02X}" for b in serial.to_bytes(max(1, (serial.bit_length() + 7) // 8), "big"))
+    tbs_sig_oid = decode_oid(tbs.children[idx + 1].children[0].raw_value)
+    outer_sig_oid = decode_oid(sig_alg_outer.children[0].raw_value)
+    sig_name = OID_NAMES.get(tbs_sig_oid, tbs_sig_oid)
+
+    issuer = decode_dn(tbs.children[idx + 2])
+    validity = tbs.children[idx + 3]
+    not_before = decode_asn1_time(validity.children[0])
+    not_after = decode_asn1_time(validity.children[1])
+    subject = decode_dn(tbs.children[idx + 4])
+    pubkey_alg, pubkey_bits = _parse_pubkey(tbs.children[idx + 5])
+
+    is_ca = False
+    sans: List[str] = []
+    for extra in tbs.children[idx + 6 :]:
+        if extra.tag_class == 2 and extra.tag_number == 3:
+            is_ca, sans = _parse_extensions(extra)
+
+    issuer_dn = format_dn(issuer)
+    subject_dn = format_dn(subject)
+    is_self_signed = issuer_dn == subject_dn
+    days_remaining = int((not_after - now).total_seconds() // 86400)
+    lifetime_days = max(0, int((not_after - not_before).total_seconds() // 86400))
+    fp_sha256 = ":".join(f"{b:02X}" for b in hashlib.sha256(der_bytes).digest())
+
+    # Cryptographic hygiene checks
+    findings: List[AuditFinding] = []
+    score = 100
+
+    if tbs_sig_oid != outer_sig_oid:
+        findings.append(AuditFinding("CRITICAL", "SIG_ALG_MISMATCH", "Inner tbsCertificate and outer signatureAlgorithm OIDs diverge."))
+        score -= 40
+
+    if tbs_sig_oid in WEAK_SIG_OIDS:
+        findings.append(AuditFinding("CRITICAL", "WEAK_SIGNATURE", f"Deprecated collision-prone signature algorithm: {sig_name}."))
+        score -= 35
+
+    if pubkey_alg == "RSA" and pubkey_bits < 2048:
+        findings.append(AuditFinding("CRITICAL", "WEAK_RSA_KEY", f"RSA key size {pubkey_bits}-bit is below the 2048-bit baseline."))
+        score -= 35
+    elif pubkey_alg.startswith("ECDSA") and pubkey_bits < 256:
+        findings.append(AuditFinding("HIGH", "WEAK_EC_KEY", f"Elliptic curve key size {pubkey_bits}-bit is below P-256."))
+        score -= 25
+
+    if now > not_after:
+        findings.append(AuditFinding("CRITICAL", "CERT_EXPIRED", f"Certificate expired {-days_remaining} days ago ({not_after.date()})."))
+        score -= 35
+    elif now < not_before:
+        findings.append(AuditFinding("HIGH", "NOT_YET_VALID", f"Certificate validity begins in the future ({not_before.date()})."))
+        score -= 20
+    elif days_remaining <= 30:
+        findings.append(AuditFinding("MEDIUM", "EXPIRING_SOON", f"Certificate expires within {days_remaining} days — schedule rotation."))
+        score -= 10
+
+    if not is_ca and lifetime_days > 398:
+        findings.append(AuditFinding("MEDIUM", "EXCESSIVE_LIFETIME", f"Leaf certificate lifetime ({lifetime_days}d) exceeds CA/B Forum 398-day ceiling."))
+        score -= 10
+
+    if not is_ca and not sans:
+        findings.append(AuditFinding("MEDIUM", "MISSING_SAN", "Leaf certificate lacks a SubjectAltName (SAN) extension (RFC 2818 deprecation)."))
+        score -= 10
+
+    if not findings:
+        findings.append(AuditFinding("INFO", "PKI_CLEAN", "Certificate satisfies modern X.509 cryptographic and validity baselines."))
+
+    return X509CertificateInfo(
+
+# Extended engine checks pending
