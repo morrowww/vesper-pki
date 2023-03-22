@@ -412,5 +412,193 @@ def inspect_der_certificate(
         findings.append(AuditFinding("INFO", "PKI_CLEAN", "Certificate satisfies modern X.509 cryptographic and validity baselines."))
 
     return X509CertificateInfo(
+        version=version,
+        serial_hex=serial_hex,
+        signature_oid=tbs_sig_oid,
+        signature_algorithm=sig_name,
+        issuer=issuer,
+        issuer_dn=issuer_dn,
+        subject=subject,
+        subject_dn=subject_dn,
+        not_before=not_before.isoformat(),
+        not_after=not_after.isoformat(),
+        days_remaining=days_remaining,
+        lifetime_days=lifetime_days,
+        pubkey_algorithm=pubkey_alg,
+        pubkey_bits=pubkey_bits,
+        is_ca=is_ca,
+        is_self_signed=is_self_signed,
+        san_entries=sans,
+        sha256_fingerprint=fp_sha256,
+        findings=findings,
+        hygiene_score=max(0, score),
+    )
 
-# Extended engine checks pending
+
+def inspect_pem_bundle(
+    pem_text: str,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Decode all PEM certificates in a bundle and validate issuer→subject chain links."""
+    matches = PEM_CERT_RE.findall(pem_text)
+    if not matches:
+        raise ValueError("No PEM CERTIFICATE blocks found.")
+
+    certs = [inspect_der_certificate(base64.b64decode("".join(b64.split())), now=now) for b64 in matches]
+    subjects = {c.subject_dn: c for c in certs}
+
+    chain_links: List[Dict[str, Any]] = []
+    chain_warnings: List[str] = []
+    for c in certs:
+        if c.is_self_signed:
+            role = "ROOT CA" if c.is_ca else "SELF-SIGNED LEAF"
+            chain_links.append({"subject": c.subject_dn, "issuer": c.issuer_dn, "role": role, "issuer_found": True})
+        else:
+            issuer_cert = subjects.get(c.issuer_dn)
+            found = issuer_cert is not None
+            role = "INTERMEDIATE CA" if c.is_ca else "LEAF"
+            chain_links.append({"subject": c.subject_dn, "issuer": c.issuer_dn, "role": role, "issuer_found": found})
+            if not found:
+                chain_warnings.append(f"Orphaned issuer for '{c.subject_dn}': issuer '{c.issuer_dn}' missing from bundle.")
+            elif issuer_cert and not issuer_cert.is_ca:
+                chain_warnings.append(f"Invalid CA constraint: issuer '{issuer_cert.subject_dn}' does not have basicConstraints CA=TRUE.")
+
+    avg_score = round(sum(c.hygiene_score for c in certs) / len(certs)) if certs else 0
+    return {
+        "certificate_count": len(certs),
+        "bundle_hygiene_score": avg_score,
+        "chain_links": chain_links,
+        "chain_warnings": chain_warnings,
+        "certificates": [c.to_dict() for c in certs],
+    }
+
+
+# ── Pure-Python ASN.1 DER X.509 Synthetic Builder (for Lab & Tests) ─────────
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    enc = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(enc)]) + enc
+
+
+def _der_tlv(tag: int, val: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(val)) + val
+
+
+def _der_int(val: int) -> bytes:
+    if val == 0:
+        b = b"\x00"
+    else:
+        length = (val.bit_length() + 8) // 8
+        b = val.to_bytes(length, "big", signed=True)
+    return _der_tlv(0x02, b)
+
+
+def _der_oid(oid: str) -> bytes:
+    parts = [int(p) for p in oid.split(".")]
+    out = bytearray([parts[0] * 40 + parts[1]])
+    for p in parts[2:]:
+        if p == 0:
+            out.append(0)
+            continue
+        chunks = []
+        while p > 0:
+            chunks.append(p & 0x7F)
+            p >>= 7
+        chunks.reverse()
+        for i, c in enumerate(chunks):
+            out.append(c | (0x80 if i < len(chunks) - 1 else 0))
+    return _der_tlv(0x06, bytes(out))
+
+
+def _der_dn(attrs: Sequence[Tuple[str, str]]) -> bytes:
+    rdns = []
+    for oid, val in attrs:
+        atv = _der_tlv(0x30, _der_oid(oid) + _der_tlv(0x0C, val.encode("utf-8")))
+        rdns.append(_der_tlv(0x31, atv))
+    return _der_tlv(0x30, b"".join(rdns))
+
+
+def _der_time(dt: datetime.datetime) -> bytes:
+    return _der_tlv(0x18, dt.astimezone(datetime.timezone.utc).strftime("%Y%m%d%H%M%SZ").encode("ascii"))
+
+
+def build_synthetic_cert_pem(
+    *,
+    serial: int,
+    subject_cn: str,
+    issuer_cn: str,
+    org: str = "MORROWWW PKI LAB",
+    sig_oid: str = "1.2.840.10045.4.3.2",
+    key_type: str = "ec_p256",   # "ec_p256", "rsa_2048", "rsa_1024", "ed25519"
+    not_before: datetime.datetime,
+    not_after: datetime.datetime,
+    is_ca: bool = False,
+    dns_sans: Optional[Sequence[str]] = None,
+) -> str:
+    """Build a structurally valid X.509 v3 PEM certificate without external tools."""
+    version_ctx = _der_tlv(0xA0, _der_int(2))  # v3
+    sig_alg = _der_tlv(0x30, _der_oid(sig_oid) + _der_tlv(0x05, b""))
+    issuer = _der_dn([("2.5.4.3", issuer_cn), ("2.5.4.10", org), ("2.5.4.6", "US")])
+    subject = _der_dn([("2.5.4.3", subject_cn), ("2.5.4.10", org), ("2.5.4.6", "US")])
+    validity = _der_tlv(0x30, _der_time(not_before) + _der_time(not_after))
+
+    if key_type == "ec_p256":
+        spki_alg = _der_tlv(0x30, _der_oid("1.2.840.10045.2.1") + _der_oid("1.2.840.10045.3.1.7"))
+        spki_key = _der_tlv(0x03, b"\x00\x04" + b"\x42" * 64)
+    elif key_type == "ed25519":
+        spki_alg = _der_tlv(0x30, _der_oid("1.3.101.112"))
+        spki_key = _der_tlv(0x03, b"\x00" + b"\x5A" * 32)
+    elif key_type in ("rsa_2048", "rsa_1024"):
+        bits = 2048 if key_type == "rsa_2048" else 1024
+        modulus = (1 << (bits - 1)) | 0x10001
+        rsa_pub = _der_tlv(0x30, _der_int(modulus) + _der_int(65537))
+        spki_alg = _der_tlv(0x30, _der_oid("1.2.840.113549.1.1.1") + _der_tlv(0x05, b""))
+        spki_key = _der_tlv(0x03, b"\x00" + rsa_pub)
+    else:
+        raise ValueError(f"Unknown synthetic key_type: {key_type}")
+
+    spki = _der_tlv(0x30, spki_alg + spki_key)
+
+    exts: List[bytes] = []
+    bc_val = _der_tlv(0x30, _der_tlv(0x01, b"\xFF") if is_ca else b"")
+    exts.append(_der_tlv(0x30, _der_oid("2.5.29.19") + _der_tlv(0x01, b"\xFF") + _der_tlv(0x04, bc_val)))
+    if dns_sans:
+        san_items = b"".join(_der_tlv(0x82, d.encode("ascii")) for d in dns_sans)
+        exts.append(_der_tlv(0x30, _der_oid("2.5.29.17") + _der_tlv(0x04, _der_tlv(0x30, san_items))))
+    ext_ctx = _der_tlv(0xA3, _der_tlv(0x30, b"".join(exts)))
+
+    tbs = _der_tlv(0x30, version_ctx + _der_int(serial) + sig_alg + issuer + validity + subject + spki + ext_ctx)
+    sig_bits = _der_tlv(0x03, b"\x00" + hashlib.sha256(tbs).digest() * 2)
+    cert_der = _der_tlv(0x30, tbs + sig_alg + sig_bits)
+
+    b64 = base64.b64encode(cert_der).decode("ascii")
+    wrapped = "\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
+    return f"-----BEGIN CERTIFICATE-----\n{wrapped}\n-----END CERTIFICATE-----\n"
+
+
+def build_demo_bundle() -> str:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certs = [
+        build_synthetic_cert_pem(
+            serial=0x1001,
+            subject_cn="Obsidian Root CA G1",
+            issuer_cn="Obsidian Root CA G1",
+            sig_oid="1.2.840.10045.4.3.3",
+            key_type="ec_p256",
+            not_before=now - datetime.timedelta(days=900),
+            not_after=now + datetime.timedelta(days=2700),
+            is_ca=True,
+        ),
+        build_synthetic_cert_pem(
+            serial=0x1002,
+            subject_cn="Obsidian Edge Issuing CA",
+            issuer_cn="Obsidian Root CA G1",
+            sig_oid="1.2.840.10045.4.3.2",
+            key_type="ec_p256",
+            not_before=now - datetime.timedelta(days=300),
+            not_after=now + datetime.timedelta(days=1000),
+            is_ca=True,
+
+# CLI & HUD integration pending
