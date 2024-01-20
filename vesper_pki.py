@@ -600,5 +600,154 @@ def build_demo_bundle() -> str:
             not_before=now - datetime.timedelta(days=300),
             not_after=now + datetime.timedelta(days=1000),
             is_ca=True,
+        ),
+        build_synthetic_cert_pem(
+            serial=0x2001,
+            subject_cn="api.velvet-edge.internal",
+            issuer_cn="Obsidian Edge Issuing CA",
+            sig_oid="1.2.840.10045.4.3.2",
+            key_type="ed25519",
+            not_before=now - datetime.timedelta(days=15),
+            not_after=now + datetime.timedelta(days=180),
+            is_ca=False,
+            dns_sans=["api.velvet-edge.internal", "gw.velvet-edge.internal"],
+        ),
+        build_synthetic_cert_pem(
+            serial=0x2002,
+            subject_cn="legacy-vpn.corp.internal",
+            issuer_cn="Obsidian Edge Issuing CA",
+            sig_oid="1.2.840.113549.1.1.5",  # SHA-1 (weak!)
+            key_type="rsa_1024",             # 1024-bit RSA (weak!)
+            not_before=now - datetime.timedelta(days=900),
+            not_after=now - datetime.timedelta(days=45),  # expired!
+            is_ca=False,
+            dns_sans=[],
+        ),
+    ]
+    return "\n".join(certs)
 
-# CLI & HUD integration pending
+
+# ── Terminal HUD & Web Workbench Server ─────────────────────────────────────
+
+def render_bundle_report(bundle: Dict[str, Any]) -> str:
+    lines = [
+        f"{CRIMSON}{BOLD}┌─ VESPER-PKI v{VERSION} // X.509 CRYPTOGRAPHIC HYGIENE & CHAIN AUDIT ──────────────┐{RST}",
+        f"{CRIMSON}│{RST} {WHITE}{BOLD}CERTIFICATES{RST}: {WHITE}{bundle['certificate_count']}{RST}   {WHITE}{BOLD}BUNDLE HYGIENE SCORE{RST}: {ROSE}{BOLD}{bundle['bundle_hygiene_score']}/100{RST}",
+        f"{CRIMSON}├───────────────────────────────────────────────────────────────────────────────┤{RST}",
+    ]
+    for c in bundle["certificates"]:
+        sc = c["hygiene_score"]
+        sc_color = GREEN if sc >= 85 else AMBER if sc >= 60 else CRIMSON
+        role = "CA" if c["is_ca"] else "LEAF"
+        lines.append(
+            f"{CRIMSON}│{RST} {WHITE}{BOLD}{c['subject_dn']}{RST}  {MUTED}[{role} · v{c['version']}]{RST}  {sc_color}{BOLD}{sc}/100{RST}"
+        )
+        lines.append(
+            f"{CRIMSON}│{RST}   {MUTED}Issuer:{RST} {WHITE}{c['issuer_dn']}{RST}  {MUTED}| Key:{RST} {ROSE}{c['pubkey_algorithm']} {c['pubkey_bits']}b{RST}"
+        )
+        lines.append(
+            f"{CRIMSON}│{RST}   {MUTED}SigAlg:{RST} {WHITE}{c['signature_algorithm']}{RST}  {MUTED}| Expires:{RST} {WHITE}{c['not_after'][:10]}{RST} ({c['days_remaining']}d)"
+        )
+        for f in c["findings"]:
+            sev = f["severity"]
+            col = CRIMSON if sev == "CRITICAL" else AMBER if sev in ("HIGH", "MEDIUM") else GREEN
+            lines.append(f"{CRIMSON}│{RST}   {col}{BOLD}[{sev:<8}]{RST} {WHITE}{f['code']}{RST}: {MUTED}{f['message']}{RST}")
+        lines.append(f"{CRIMSON}├───────────────────────────────────────────────────────────────────────────────┤{RST}")
+    for w in bundle["chain_warnings"]:
+        lines.append(f"{CRIMSON}│{RST} {AMBER}{BOLD}[CHAIN WARN]{RST} {WHITE}{w}{RST}")
+    lines.append(f"{CRIMSON}{BOLD}└───────────────────────────────────────────────────────────────────────────────┘{RST}")
+    return "\n".join(lines)
+
+
+def serve_workbench(port: int) -> None:
+    web_dir = Path(__file__).parent / "web"
+    demo_pem = build_demo_bundle()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path in ("/", "/index.html"):
+                html = (web_dir / "index.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            elif self.path == "/api/demo":
+                self._send_json(200, {"pem": demo_pem, "audit": inspect_pem_bundle(demo_pem)})
+            else:
+                self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:
+            if self.path == "/api/audit":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(raw)
+                    pem = data.get("pem", "")
+                    result = inspect_pem_bundle(pem)
+                    self._send_json(200, result)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+            else:
+                self._send_json(404, {"error": "Not found"})
+
+    with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
+        print(f"{CRIMSON}{BOLD}VESPER-PKI Workbench{RST} listening on {WHITE}http://127.0.0.1:{port}{RST}")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vesper-pki",
+        description="Pure-Python ASN.1 DER/PEM X.509 certificate inspector & PKI hygiene auditor.",
+    )
+    parser.add_argument("--demo", action="store_true", help="Inspect built-in synthetic X.509 PKI bundle.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    parser.add_argument("--serve", action="store_true", help="Launch obsidian/burgundy Web PKI Workbench.")
+    parser.add_argument("--port", type=int, default=8445, help="Port for --serve (default: 8445).")
+    parser.add_argument("file", nargs="?", help="Path to a PEM bundle or raw DER certificate file.")
+    args = parser.parse_args(argv)
+
+    if args.serve:
+        serve_workbench(args.port)
+        return 0
+
+    if args.demo or not args.file:
+        bundle = inspect_pem_bundle(build_demo_bundle())
+    else:
+        raw = Path(args.file).read_bytes()
+        if b"-----BEGIN CERTIFICATE-----" in raw:
+            bundle = inspect_pem_bundle(raw.decode("utf-8", errors="replace"))
+        else:
+            cert = inspect_der_certificate(raw)
+            bundle = {
+                "certificate_count": 1,
+                "bundle_hygiene_score": cert.hygiene_score,
+                "chain_links": [{"subject": cert.subject_dn, "issuer": cert.issuer_dn, "role": "CA" if cert.is_ca else "LEAF", "issuer_found": cert.is_self_signed}],
+                "chain_warnings": [],
+                "certificates": [cert.to_dict()],
+            }
+
+    if args.json:
+        print(json.dumps(bundle, indent=2))
+    else:
+        print(render_bundle_report(bundle))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

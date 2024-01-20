@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VESPER-PKI // X.509 Trust-Store Workbench</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --panel: #070204;
+      --border: #591124;
+      --crimson: #d9264b;
+      --rose: #f26b8a;
+      --white: #f0f2f4;
+      --muted: #8b949e;
+      --green: #2ecc71;
+      --amber: #f5b041;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--white);
+      font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+      font-size: 13px;
+    }
+    header {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      padding: 16px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 18px;
+      box-shadow: 0 0 18px rgba(217, 38, 75, 0.14);
+    }
+    .brand { color: var(--crimson); font-weight: 700; font-size: 18px; letter-spacing: 2px; }
+    .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .badge { border: 1px solid var(--crimson); color: var(--crimson); padding: 4px 10px; font-size: 11px; letter-spacing: 1px; }
+    .grid { display: grid; grid-template-columns: 1fr 1.45fr; gap: 18px; }
+    .card {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      padding: 16px;
+    }
+    h2 {
+      margin: 0 0 12px;
+      color: var(--crimson);
+      font-size: 13px;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      border-bottom: 1px solid #2a0812;
+      padding-bottom: 8px;
+    }
+    textarea {
+      width: 100%;
+      height: 360px;
+      background: #020001;
+      color: #d6dde6;
+      border: 1px solid var(--border);
+      padding: 12px;
+      font-family: inherit;
+      font-size: 11px;
+      resize: vertical;
+    }
+    .actions { margin-top: 12px; display: flex; gap: 10px; }
+    button {
+      background: #1a040a;
+      color: var(--white);
+      border: 1px solid var(--crimson);
+      padding: 8px 16px;
+      font-family: inherit;
+      cursor: pointer;
+      letter-spacing: 1px;
+    }
+    button:hover { background: var(--crimson); color: #000; font-weight: 700; }
+    .cert {
+      border: 1px solid #3c0c19;
+      background: #040102;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .cert-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .cn { color: var(--white); font-weight: 700; }
+    .meta { color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .finding { margin-top: 6px; font-size: 11px; }
+    .sev-CRITICAL { color: var(--crimson); font-weight: 700; }
+    .sev-HIGH, .sev-MEDIUM { color: var(--amber); font-weight: 700; }
+    .sev-INFO { color: var(--green); font-weight: 700; }
+    .score-pill { padding: 2px 8px; border: 1px solid currentColor; font-size: 11px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand">VESPER-PKI // X.509 TRUST-STORE WORKBENCH</div>
+      <div class="sub">Zero-dependency ASN.1 DER/PEM inspector · Cryptography &amp; Access Control</div>
+    </div>
+    <div class="badge" id="bundleScore">SCORE: --</div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>PEM Certificate Bundle Input</h2>
+      <textarea id="pemInput" spellcheck="false" placeholder="Paste one or more -----BEGIN CERTIFICATE----- blocks..."></textarea>
+      <div class="actions">
+        <button id="auditBtn">AUDIT BUNDLE</button>
+        <button id="demoBtn">LOAD LAB BUNDLE</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Cryptographic Hygiene &amp; Chain Findings</h2>
+      <div id="results">Loading lab bundle…</div>
+    </div>
+  </div>
+
+  <script>
+    const pemInput = document.getElementById("pemInput");
+    const results = document.getElementById("results");
+    const bundleScore = document.getElementById("bundleScore");
+
+    function renderAudit(data) {
+      if (data.error) {
+        results.innerHTML = `<div class="sev-CRITICAL">ERROR: ${data.error}</div>`;
+        return;
+      }
+      bundleScore.textContent = `BUNDLE SCORE: ${data.bundle_hygiene_score}/100 · ${data.certificate_count} CERTS`;
+      let html = "";
+      for (const c of data.certificates) {
+        const col = c.hygiene_score >= 85 ? "var(--green)" : c.hygiene_score >= 60 ? "var(--amber)" : "var(--crimson)";
+        html += `<div class="cert">
+          <div class="cert-head">
+            <span class="cn">${c.subject_dn}</span>
+            <span class="score-pill" style="color:${col}">${c.hygiene_score}/100</span>
+          </div>
+          <div class="meta">
+            Issuer: ${c.issuer_dn}<br/>
+            Key: ${c.pubkey_algorithm} (${c.pubkey_bits}-bit) · Sig: ${c.signature_algorithm}<br/>
+            Valid: ${c.not_before.slice(0,10)} → ${c.not_after.slice(0,10)} (${c.days_remaining}d left) · CA: ${c.is_ca}
+          </div>
+          ${c.findings.map(f => `<div class="finding"><span class="sev-${f.severity}">[${f.severity}]</span> ${f.code}: ${f.message}</div>`).join("")}
+        </div>`;
+      }
+      if (data.chain_warnings.length) {
+        html += `<div class="cert">${data.chain_warnings.map(w => `<div class="sev-MEDIUM">[CHAIN] ${w}</div>`).join("")}</div>`;
+      }
+      results.innerHTML = html;
+    }
+
+    async function loadDemo() {
+      const res = await fetch("/api/demo");
+      const data = await res.json();
+      pemInput.value = data.pem;
+      renderAudit(data.audit);
+    }
+
+    document.getElementById("demoBtn").addEventListener("click", loadDemo);
+    document.getElementById("auditBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/audit", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({pem: pemInput.value}),
+      });
+      renderAudit(await res.json());
+    });
+
+    loadDemo();
+  </script>
+</body>
+</html>

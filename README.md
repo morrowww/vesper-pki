@@ -17,3 +17,19 @@
 # Audit built-in synthetic X.509 root + intermediate + leaf + legacy lab bundle
 python3 vesper_pki.py --demo
 
+# Inspect a real PEM bundle or DER file
+python3 vesper_pki.py /path/to/fullchain.pem
+
+# Emit machine-readable JSON for PKI compliance gates
+python3 vesper_pki.py --demo --json
+
+# Launch the dark burgundy Web PKI Trust-Store Workbench (http://127.0.0.1:8445)
+python3 vesper_pki.py --serve --port 8445
+
+# Run unit tests
+python3 -m unittest -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
