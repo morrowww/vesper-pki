@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.3.0"
 
 # ANSI palette — obsidian / burgundy / white
 RST = "\033[0m"
