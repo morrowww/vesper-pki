@@ -30,6 +30,17 @@ python3 vesper_pki.py --serve --port 8445
 python3 -m unittest -v
 ```
 
+## Version History
+
+| Version | Date | Highlights & Feature Additions |
+| :--- | :--- | :--- |
+| **`v1.3.0`** | `2026-05` | Refined obsidian/burgundy Web PKI Trust-Store Workbench UI and verified zero-OpenSSL unit test coverage. |
+| **`v1.2.0`** | `2024-11` | Added Ed25519 SPKI parsing (`1.3.101.112`), CA/B Forum 398-day leaf lifetime checks, and strict non-CA issuer validation. |
+| **`v1.0.0`** | `2024-01` | First stable release: PEM bundle issuer-to-subject chain validator, synthetic DER certificate builder, and Web PKI Workbench (`--serve`). |
+| **`v0.7.0`** | `2023-03` | Added X.509 v3 `BasicConstraints` and `SubjectAltName` decoding plus MD5/SHA-1/weak-RSA hygiene linting. |
+| **`v0.3.0`** | `2022-05` | Implemented X.509 TBSCertificate parser, UTCTime/GeneralizedTime decoding, and RSA modulus bit-length extraction. |
+| **`v0.1.0`** | `2021-09` | Initial pure-Python ASN.1 DER Tag-Length-Value decoder and PKIX OID registry. |
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
